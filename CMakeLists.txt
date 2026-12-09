@@ -1,242 +1,161 @@
-cmake_minimum_required(VERSION 3.16)
-project(zlib C)
+cmake_minimum_required(VERSION 3.24)
+project(zlib_external LANGUAGES C)
+include(ExternalProject)
+include(ProcessorCount)
 
+if(NOT WIN32 OR CMAKE_CONFIGURATION_TYPES)
+    message(FATAL_ERROR "Use Windows with a single-configuration generator (Ninja) and separate Debug/Release directories")
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "zlib configuration" FORCE)
+endif()
+if(NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|Release|RelWithDebInfo|MinSizeRel)$")
+    message(FATAL_ERROR "Unsupported CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
+endif()
+
+option(__REACTOS__ "Target Windows XP/ReactOS" OFF)
 if(__REACTOS__)
-    set(PORT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/zconf.h.cmakein" "${CMAKE_CURRENT_BINARY_DIR}/zconf.h")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/zlib")
-    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/zlib/config.h" CONTENT "#pragma once\n#undef Z_HAVE_UNISTD_H\n#undef _LARGEFILE64_SOURCE\n")
-    set(zlib_sources adler32.c compress.c crc32.c deflate.c gzclose.c gzlib.c
-        gzread.c gzwrite.c infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c)
-    list(TRANSFORM zlib_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
-    add_library(zlib SHARED ${zlib_sources})
-    set_target_properties(zlib PROPERTIES PREFIX "")
-    target_compile_definitions(zlib PRIVATE ZLIB_DLL __REACTOS__ _WIN32_WINNT=0x0501 WINVER=0x0501)
-    target_include_directories(zlib BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
-    install(TARGETS zlib RUNTIME DESTINATION binary ARCHIVE DESTINATION library)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/zlib.h" "${CMAKE_CURRENT_BINARY_DIR}/zconf.h" DESTINATION include)
-
-    return()
-endif()
-set(CMAKE_ALLOW_LOOSE_LOOP_CONSTRUCTS ON)
-
-
-set(VERSION "1.2.13")
-
-set(INSTALL_BIN_DIR "${CMAKE_INSTALL_PREFIX}/bin" CACHE PATH "Installation directory for executables")
-set(INSTALL_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib" CACHE PATH "Installation directory for libraries")
-set(INSTALL_INC_DIR "${CMAKE_INSTALL_PREFIX}/include" CACHE PATH "Installation directory for headers")
-set(INSTALL_MAN_DIR "${CMAKE_INSTALL_PREFIX}/share/man" CACHE PATH "Installation directory for manual pages")
-set(INSTALL_PKGCONFIG_DIR "${CMAKE_INSTALL_PREFIX}/share/pkgconfig" CACHE PATH "Installation directory for pkgconfig (.pc) files")
-
-include(CheckTypeSize)
-include(CheckFunctionExists)
-include(CheckIncludeFile)
-include(CheckCSourceCompiles)
-enable_testing()
-
-check_include_file(sys/types.h HAVE_SYS_TYPES_H)
-check_include_file(stdint.h    HAVE_STDINT_H)
-check_include_file(stddef.h    HAVE_STDDEF_H)
-
-#
-# Check to see if we have large file support
-#
-set(CMAKE_REQUIRED_DEFINITIONS -D_LARGEFILE64_SOURCE=1)
-# We add these other definitions here because CheckTypeSize.cmake
-# in CMake 2.4.x does not automatically do so and we want
-# compatibility with CMake 2.4.x.
-if(HAVE_SYS_TYPES_H)
-    list(APPEND CMAKE_REQUIRED_DEFINITIONS -DHAVE_SYS_TYPES_H)
-endif()
-if(HAVE_STDINT_H)
-    list(APPEND CMAKE_REQUIRED_DEFINITIONS -DHAVE_STDINT_H)
-endif()
-if(HAVE_STDDEF_H)
-    list(APPEND CMAKE_REQUIRED_DEFINITIONS -DHAVE_STDDEF_H)
-endif()
-check_type_size(off64_t OFF64_T)
-if(HAVE_OFF64_T)
-   add_definitions(-D_LARGEFILE64_SOURCE=1)
-endif()
-set(CMAKE_REQUIRED_DEFINITIONS) # clear variable
-add_compile_definitions(ZLIB_DEBUG)
-
-add_compile_options($<$<CXX_COMPILER_ID:GNU>:-Wno-deprecated-non-prototype>)
-#
-# Check for fseeko
-#
-check_function_exists(fseeko HAVE_FSEEKO)
-if(NOT HAVE_FSEEKO)
-    add_definitions(-DNO_FSEEKO)
+    if(NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+        message(FATAL_ERROR "XP requires 32-bit MinGW targeting MSVCRT, without UCRT")
+    endif()
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("#include <_mingw.h>\n#ifdef _UCRT\n#error UCRT is unavailable on XP\n#endif\nint main(void) { return 0; }" ZLIB_XP_MSVCRT_TOOLCHAIN)
+    if(NOT ZLIB_XP_MSVCRT_TOOLCHAIN)
+        message(FATAL_ERROR "The XP toolchain must use MSVCRT, not UCRT")
+    endif()
+    set(profile xp)
+else()
+    if(NOT MSVC AND NOT MINGW)
+        message(FATAL_ERROR "Supported Windows compilers: MSVC and MinGW")
+    endif()
+    set(profile windows)
 endif()
 
-#
-# Check for unistd.h
-#
-check_include_file(unistd.h Z_HAVE_UNISTD_H)
+set(ZLIB_VERSION "1.3.1" CACHE STRING "Pinned zlib release")
+set(ZLIB_SHA256 "" CACHE STRING "SHA256 for a custom release")
+set(ZLIB_URL "" CACHE STRING "Optional archive URL or local file")
+set(ZLIB_SOURCE_DIR "" CACHE PATH "Optional existing unmodified sources")
+set(ZLIB_INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/install" CACHE PATH "Installed zlib SDK")
+
+ProcessorCount(default_jobs)
+if(NOT default_jobs)
+    set(default_jobs 4)
+endif()
+set(ZLIB_JOBS "${default_jobs}" CACHE STRING "Parallel build jobs")
+if(NOT ZLIB_JOBS MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "ZLIB_JOBS must be positive")
+endif()
+
+get_filename_component(ZLIB_INSTALL_DIR "${ZLIB_INSTALL_DIR}" ABSOLUTE)
+
+set(hash_1.3.1 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
+if(ZLIB_SHA256)
+    set(archive_hash "${ZLIB_SHA256}")
+else()
+    set(archive_hash "${hash_${ZLIB_VERSION}}")
+endif()
+if(NOT archive_hash AND NOT ZLIB_SOURCE_DIR)
+    message(FATAL_ERROR "Supply ZLIB_SHA256 for unlisted releases")
+endif()
+
+if(CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(target_arch arm64)
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(target_arch x64)
+else()
+    set(target_arch Win32)
+endif()
 
 if(MSVC)
-    #set(CMAKE_DEBUG_POSTFIX "d")
-    add_definitions(-D_CRT_SECURE_NO_DEPRECATE)
-    add_definitions(-D_CRT_NONSTDC_NO_DEPRECATE)
-    include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+    set(toolchain_name msvc)
+else()
+    set(toolchain_name mingw)
 endif()
 
+get_filename_component(default_external_root
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../operating_system/external_build" ABSOLUTE)
+set(EXTERNAL_BUILD_ROOT "${default_external_root}" CACHE PATH "Shared external_build root")
+get_filename_component(EXTERNAL_BUILD_ROOT "${EXTERNAL_BUILD_ROOT}" ABSOLUTE)
 
-#set(ZLIB_PC ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.pc)
-#configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/${PROJECT_NAME}.pc.cmakein
-#		${ZLIB_PC} @ONLY)
-#configure_file(	${CMAKE_CURRENT_SOURCE_DIR}/zconf.h.cmakein
-#		${CMAKE_CURRENT_BINARY_DIR}/zconf.h @ONLY)
-include_directories(${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set(build_root "${EXTERNAL_BUILD_ROOT}/.build/zlib/${toolchain_name}/${target_arch}/${CMAKE_BUILD_TYPE}")
+set(settings "${CMAKE_CURRENT_BINARY_DIR}/zlib-settings.cmake")
+set(settings_content "# Generated zlib settings\n")
+foreach(name IN ITEMS CMAKE_C_COMPILER CMAKE_RC_COMPILER CMAKE_MAKE_PROGRAM
+        CMAKE_SIZEOF_VOID_P CMAKE_C_COMPILER_ARCHITECTURE_ID CMAKE_BUILD_TYPE
+        MSVC MINGW __REACTOS__ ZLIB_VERSION ZLIB_INSTALL_DIR ZLIB_JOBS)
+    string(APPEND settings_content "set(${name} [==[${${name}}]==])\n")
+endforeach()
+file(CONFIGURE OUTPUT "${settings}" CONTENT "${settings_content}" @ONLY)
 
-
-#============================================================================
-# ${PROJECT_NAME}
-#============================================================================
-
-set(ZLIB_PUBLIC_HDRS
-    #zconf.h
-    include/${PROJECT_NAME}.h
-)
-set(ZLIB_PRIVATE_HDRS
-    crc32.h
-    deflate.h
-    gzguts.h
-    inffast.h
-    inffixed.h
-    inflate.h
-    inftrees.h
-    trees.h
-    include/zutil.h
-)
-set(ZLIB_SRCS
-    adler32.c
-    compress.c
-    crc32.c
-    deflate.c
-    gzclose.c
-    gzlib.c
-    gzread.c
-    gzwrite.c
-    inflate.c
-    infback.c
-    inftrees.c
-    inffast.c
-    trees.c
-    uncompr.c
-    zutil.c
-)
-
-if(NOT MINGW)
-    set(ZLIB_DLL_SRCS
-        win32/zlib1.rc # If present will override custom build rule below.
-    )
-endif()
-
-# parse the full version number from ${PROJECT_NAME}.h and include in ZLIB_FULL_VERSION
-file(READ ${CMAKE_CURRENT_SOURCE_DIR}/include/${PROJECT_NAME}.h _zlib_h_contents)
-string(REGEX REPLACE ".*#define[ \t]+ZLIB_VERSION[ \t]+\"([-0-9A-Za-z.]+)\".*"
-    "\\1" ZLIB_FULL_VERSION ${_zlib_h_contents})
-
-if(MINGW)
-    # This gets us DLL resource information when compiling on MinGW.
-    if(NOT CMAKE_RC_COMPILER)
-        set(CMAKE_RC_COMPILER windres.exe)
+if(ZLIB_SOURCE_DIR)
+    if(NOT EXISTS "${ZLIB_SOURCE_DIR}/CMakeLists.txt" OR NOT EXISTS "${ZLIB_SOURCE_DIR}/zlib.h")
+        message(FATAL_ERROR "ZLIB_SOURCE_DIR must contain zlib sources")
     endif()
-
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/zlib1rc.obj
-                       COMMAND ${CMAKE_RC_COMPILER}
-                            -D GCC_WINDRES
-                            -I ${CMAKE_CURRENT_SOURCE_DIR}
-                            -I ${CMAKE_CURRENT_BINARY_DIR}
-                            -o ${CMAKE_CURRENT_BINARY_DIR}/zlib1rc.obj
-                            -i ${CMAKE_CURRENT_SOURCE_DIR}/win32/zlib1.rc)
-    set(ZLIB_DLL_SRCS ${CMAKE_CURRENT_BINARY_DIR}/zlib1rc.obj)
-endif(MINGW)
-
-add_library(${PROJECT_NAME} SHARED ${ZLIB_SRCS} ${ZLIB_DLL_SRCS} ${ZLIB_PUBLIC_HDRS} ${ZLIB_PRIVATE_HDRS})
-add_library(static_${PROJECT_NAME} STATIC ${ZLIB_SRCS} ${ZLIB_PUBLIC_HDRS} ${ZLIB_PRIVATE_HDRS})
-
-message(STATUS "\${OPERATING_SYSTEM_LOWERED_NAME} is ${OPERATING_SYSTEM_LOWERED_NAME}")
-target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../operating_system/operating_system-${OPERATING_SYSTEM_LOWERED_NAME}/configuration)
-target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../operating_system/operating_system-${OPERATING_SYSTEM_LOWERED_NAME}/configuration/${PROJECT_NAME})
-target_include_directories(static_${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../operating_system/operating_system-${OPERATING_SYSTEM_LOWERED_NAME}/configuration)
-target_include_directories(static_${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../operating_system/operating_system-${OPERATING_SYSTEM_LOWERED_NAME}/configuration/${PROJECT_NAME})
-
-
-
-set_target_properties(${PROJECT_NAME} PROPERTIES DEFINE_SYMBOL ZLIB_DLL)
-set_target_properties(${PROJECT_NAME} PROPERTIES SOVERSION 1)
-
-if(NOT CYGWIN)
-    # This property causes shared libraries on Linux to have the full version
-    # encoded into their final filename.  We disable this on Cygwin because
-    # it causes cygz-${ZLIB_FULL_VERSION}.dll to be created when cygz.dll
-    # seems to be the default.
-    #
-    # This has no effect with MSVC, on that platform the version info for
-    # the DLL comes from the resource file win32/zlib1.rc
-    set_target_properties(${PROJECT_NAME} PROPERTIES VERSION ${ZLIB_FULL_VERSION})
+    set(source_arguments SOURCE_DIR "${ZLIB_SOURCE_DIR}" DOWNLOAD_COMMAND "")
+else()
+    if(ZLIB_URL)
+        set(download_url "${ZLIB_URL}")
+    else()
+        set(download_url "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz")
+    endif()
+    set(source_arguments
+        SOURCE_DIR "${EXTERNAL_BUILD_ROOT}/zlib"
+        DOWNLOAD_DIR "${EXTERNAL_BUILD_ROOT}/.downloads/zlib"
+        URL "${download_url}"
+        URL_HASH "SHA256=${archive_hash}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 endif()
 
-if(UNIX)
-    # On unix-like platforms the library is almost always called libz
-   #set_target_properties(${PROJECT_NAME} static_${PROJECT_NAME} PROPERTIES OUTPUT_NAME z)
-   if(NOT APPLE)
-     set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS "-Wl,--version-script,\"${CMAKE_CURRENT_SOURCE_DIR}/${PROJECT_NAME}.map\"")
-   endif()
-elseif(BUILD_SHARED_LIBS AND WIN32)
-    # Creates zlib1.dll when building shared library version
-    set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX "1.dll")
+file(MAKE_DIRECTORY "${ZLIB_INSTALL_DIR}/include")
+if(MSVC)
+    set(implib "${ZLIB_INSTALL_DIR}/lib/zlib.lib")
+else()
+    set(implib "${ZLIB_INSTALL_DIR}/lib/libzlib.dll.a")
+endif()
+set(dll "${ZLIB_INSTALL_DIR}/bin/zlib.dll")
+
+add_library(zlib SHARED IMPORTED GLOBAL)
+set_target_properties(zlib PROPERTIES
+    IMPORTED_IMPLIB "${implib}"
+    IMPORTED_LOCATION "${dll}"
+    INTERFACE_INCLUDE_DIRECTORIES "${ZLIB_INSTALL_DIR}/include"
+    IMPORTED_NO_SYSTEM TRUE)
+add_library(ZLIB::ZLIB ALIAS zlib)
+
+ExternalProject_Add(zlib_build ${source_arguments}
+    PREFIX "${build_root}"
+    BINARY_DIR "${build_root}/build"
+    CONFIGURE_COMMAND "${CMAKE_COMMAND}" "-DSETTINGS_FILE=${settings}"
+        "-DSOURCE_DIR=<SOURCE_DIR>" "-DBINARY_DIR=<BINARY_DIR>" -DPHASE=configure
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/configure.cmake"
+    BUILD_COMMAND "${CMAKE_COMMAND}" "-DSETTINGS_FILE=${settings}"
+        "-DBINARY_DIR=<BINARY_DIR>" -DPHASE=build
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/configure.cmake"
+    INSTALL_COMMAND "${CMAKE_COMMAND}" "-DSETTINGS_FILE=${settings}"
+        "-DBINARY_DIR=<BINARY_DIR>" -DPHASE=install
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/configure.cmake"
+    BUILD_BYPRODUCTS "${implib}" "${dll}"
+    LOG_DOWNLOAD ON LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+ExternalProject_Add_StepDependencies(zlib_build configure "${settings}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/configure.cmake")
+
+if(DEFINED EXTERNAL_BUILD_HEADER_STORAGE_ROOT)
+    set(storage_root "${EXTERNAL_BUILD_HEADER_STORAGE_ROOT}")
+else()
+    get_filename_component(storage_root
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../../operating_system/storage-windows" ABSOLUTE)
 endif()
 
-if(NOT SKIP_INSTALL_LIBRARIES AND NOT SKIP_INSTALL_ALL )
-    install(TARGETS ${PROJECT_NAME} static_${PROJECT_NAME}
-        RUNTIME DESTINATION "${INSTALL_BIN_DIR}"
-        ARCHIVE DESTINATION "${INSTALL_LIB_DIR}"
-        LIBRARY DESTINATION "${INSTALL_LIB_DIR}" )
-endif()
-if(NOT SKIP_INSTALL_HEADERS AND NOT SKIP_INSTALL_ALL )
-    install(FILES ${ZLIB_PUBLIC_HDRS} DESTINATION "${INSTALL_INC_DIR}")
-endif()
-if(NOT SKIP_INSTALL_FILES AND NOT SKIP_INSTALL_ALL )
-    install(FILES ${PROJECT_NAME}.3 DESTINATION "${INSTALL_MAN_DIR}/man3")
-endif()
-if(NOT SKIP_INSTALL_FILES AND NOT SKIP_INSTALL_ALL )
-    install(FILES ${ZLIB_PC} DESTINATION "${INSTALL_PKGCONFIG_DIR}")
-endif()
+ExternalProject_Add_Step(zlib_build stage_outputs
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSDK_DIR=${ZLIB_INSTALL_DIR}"
+        "-DSTORAGE_PROFILE_DIR=${storage_root}/${target_arch}/${CMAKE_BUILD_TYPE}"
+        "-DMSVC=${MSVC}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/stage-outputs.cmake"
+    DEPENDEES install
+    ALWAYS TRUE
+    COMMENT "Staging zlib outputs into ${storage_root}/${target_arch}/${CMAKE_BUILD_TYPE}")
 
-#============================================================================
-# Example binaries
-#============================================================================
-
-#add_executable(example test/example.c)
-#target_link_libraries(example ${PROJECT_NAME})
-#add_test(example example)
-
-#add_executable(minigzip test/minigzip.c)
-#target_link_libraries(minigzip ${PROJECT_NAME})
-
-#if(HAVE_OFF64_T)
-#    add_executable(example64 test/example.c)
-#    target_link_libraries(example64 ${PROJECT_NAME})
-#    set_target_properties(example64 PROPERTIES COMPILE_FLAGS "-D_FILE_OFFSET_BITS=64")
-#    add_test(example64 example64)
-#
-#    add_executable(minigzip64 test/minigzip.c)
-#    target_link_libraries(minigzip64 ${PROJECT_NAME})
-#    set_target_properties(minigzip64 PROPERTIES COMPILE_FLAGS "-D_FILE_OFFSET_BITS=64")
-#endif()
-#
-#
-
-list(APPEND library_include_directories ${CMAKE_CURRENT_SOURCE_DIR})
-list(APPEND library_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include/${PROJECT_NAME})
-list(APPEND library_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/../../../operating_system/operating_system-${PLATFORM_NAME}/configuration/${PROJECT_NAME})
-
-
-target_include_directories(${PROJECT_NAME} PRIVATE ${library_include_directories})
-target_include_directories(static_${PROJECT_NAME} PRIVATE ${library_include_directories})
-
+add_dependencies(zlib zlib_build)
+message(STATUS "zlib ${ZLIB_VERSION}: ${profile}, ${target_arch}, ${CMAKE_BUILD_TYPE}, install=${ZLIB_INSTALL_DIR}")
